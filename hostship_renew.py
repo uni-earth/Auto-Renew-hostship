@@ -41,7 +41,7 @@ def env(key, default=''):
 
 PANEL = env('HS_PANEL_URL', 'https://panel.host-ship.com').rstrip('/')
 API_KEY = env('HS_API_KEY')
-SERVER_ID = env('HS_SERVER_ID')
+SERVER_ID = env('HS_SERVER_ID', 'f5876bd5')
 INTERVAL = int(env('RENEW_INTERVAL', '4'))
 TG_BOT_TOKEN = env('TG_BOT_TOKEN')
 TG_CHAT_ID = env('TG_CHAT_ID')
