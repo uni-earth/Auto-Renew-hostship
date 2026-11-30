@@ -3,7 +3,7 @@ name: HostShip Auto Renew
 on:
   schedule:
     # 每天 2 次: 北京 07:43 / 19:43 (UTC 23:43 / 11:43)
-    - cron: '16 22,10 * * *'
+    - cron: '16 1,13 * * *'
   workflow_dispatch:
 
 permissions:
