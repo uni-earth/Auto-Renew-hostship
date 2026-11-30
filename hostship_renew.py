@@ -3,22 +3,25 @@
 """
 host-ship.com (Jexactyl 面板) 免费服务器自动续期
 纯 Client API Key 方案，无需浏览器 / 无需模拟登录
+每 RENEW_INTERVAL 天续期一次, 节奏由 time.txt 记录的"上次成功续期日期"控制
 
 流程:
+  0. 读 time.txt (YYYY-MM-DD); 距今 < RENEW_INTERVAL 天 -> 静默退出, 不做任何事
   1. GET  /api/client/servers/{id}   读取服务器信息 + 剩余续期天数
-  2. 剩余天数 <= 阈值 -> POST /api/client/servers/{id}/renew
-  3. 再次 GET 验证剩余天数变化
-  4. Pillow 生成状态卡片 -> Telegram sendPhoto 每轮必发 (带图)
+  2. POST /api/client/servers/{id}/renew
+  3. 再次 GET 验证剩余天数变化, 成功后把当天日期写回 time.txt
+  4. Pillow 生成状态卡片 -> Telegram sendPhoto (仅在真正执行续期时发送)
 
 环境变量:
   HS_API_KEY       面板 Client API Key (ptlc_ 开头)          [必填]
-  HS_SERVER_ID     服务器 identifier, 即 /server/xxx 里那段   [默认 c12fd5d9]
+  HS_SERVER_ID     服务器 identifier, 即 /server/xxx 里那段   [默认 8ab68f3d]
   HS_PANEL_URL     面板地址                                   [默认 https://panel.host-ship.com]
-  RENEW_THRESHOLD  剩余天数 <= 该值时才续期                    [默认 4]
+  RENEW_INTERVAL   续期间隔天数, 按 time.txt 日期计算          [默认 4]
   TG_BOT_TOKEN     Telegram Bot Token                        [可选, 不填则不通知]
   TG_CHAT_ID       Telegram Chat ID                          [可选]
 """
 
+import datetime
 import io
 import json
 import os
@@ -39,9 +42,11 @@ def env(key, default=''):
 PANEL = env('HS_PANEL_URL', 'https://panel.host-ship.com').rstrip('/')
 API_KEY = env('HS_API_KEY')
 SERVER_ID = env('HS_SERVER_ID', '8ab68f3d')
-RENEW_THRESHOLD = int(env('RENEW_THRESHOLD', '4'))
+INTERVAL = int(env('RENEW_INTERVAL', '4'))
 TG_BOT_TOKEN = env('TG_BOT_TOKEN')
 TG_CHAT_ID = env('TG_CHAT_ID')
+
+TIME_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'time.txt')
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36')
@@ -49,6 +54,34 @@ UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
 
 def log(msg):
     print(f'[{time.strftime("%H:%M:%S")}] {msg}', flush=True)
+
+
+# ---------------- 续期节奏 (time.txt) ----------------
+
+def today():
+    """北京时间今天 (UTC+8, 无夏令时), 与 runner 的 UTC 解耦"""
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    return datetime.datetime.now(tz).date()
+
+
+def read_last_date():
+    """读 time.txt 的上次成功续期日期; 兼容旧格式 'YYYY-MM-DD HH:MM:SS'
+    文件缺失 / 内容不可解析 -> None (视为到期, 立即续期)"""
+    try:
+        with open(TIME_FILE, encoding='utf-8') as f:
+            raw = f.read().strip()
+    except OSError:
+        return None
+    try:
+        return datetime.datetime.strptime(raw[:10], '%Y-%m-%d').date()
+    except ValueError:
+        return None
+
+
+def write_last_date(d):
+    """只写日期, 一行, LF 结尾"""
+    with open(TIME_FILE, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(d.isoformat() + '\n')
 
 
 # ---------------- Telegram ----------------
@@ -240,7 +273,19 @@ def main():
         tg_notify('❌ <b>HostShip 续期失败</b>\n原因: 未配置 HS_API_KEY')
         sys.exit(1)
 
-    log(f'面板: {PANEL}  服务器: {SERVER_ID}  阈值: ≤{RENEW_THRESHOLD} 天')
+    log(f'面板: {PANEL}  服务器: {SERVER_ID}  间隔: {INTERVAL} 天')
+
+    # 0) 日期闸门: 不足间隔 -> 静默退出, 不读取面板、不发通知、不写 time.txt
+    now = today()
+    last = read_last_date()
+    if last is not None:
+        gap = (now - last).days
+        if gap < INTERVAL:
+            log(f'上次续期 {last}, 距今 {gap} 天 (< {INTERVAL}), 跳过本轮')
+            return
+        log(f'上次续期 {last}, 距今 {gap} 天, 到期续期')
+    else:
+        log('time.txt 无有效日期, 视为到期')
 
     # 1) 读取服务器状态
     code, attrs = get_server()
@@ -265,17 +310,8 @@ def main():
                renewal, detail='Server suspended')
         sys.exit(1)
 
-    # 2) 判断是否需要续期
-    if renewal is not None and renewal > RENEW_THRESHOLD:
-        log(f'剩余 {renewal} 天 > 阈值 {RENEW_THRESHOLD}, 本轮无需续期')
-        notify('skip', '✅ <b>HostShip 巡检正常</b>',
-               [f'服务器: <b>{name}</b> (<code>{SERVER_ID}</code>)',
-                f'剩余: <b>{renewal}</b> 天 (阈值 {RENEW_THRESHOLD}, 无需续期)'],
-               renewal, detail='No renewal needed')
-        return
-
-    # 3) 执行续期
-    log(f'剩余 {renewal} 天 ≤ {RENEW_THRESHOLD}, 执行续期...')
+    # 2) 执行续期
+    log(f'执行续期 (当前剩余 {renewal} 天)...')
     rcode, rdata = api('POST', f'/api/client/servers/{SERVER_ID}/renew')
     log(f'续期响应: HTTP {rcode} {str(rdata)[:200]}')
 
@@ -287,16 +323,25 @@ def main():
                renewal, detail=msg)
         sys.exit(1)
 
-    # 4) 验证续期结果
+    # 3) 验证续期结果
     time.sleep(2)
     vcode, vattrs = get_server()
     new_renewal = vattrs.get('renewal', None) if vcode == 200 else None
     log(f'续期后剩余: {new_renewal} 天')
 
-    notify('renew', '🎉 <b>HostShip 续期成功</b>',
+    # 只有 API 接受且天数确实推进/未知才记录日期, 否则下一轮重试
+    ok = new_renewal is None or renewal is None or new_renewal > renewal
+    if ok:
+        write_last_date(now)
+        log(f'已写入 time.txt -> {now}')
+    else:
+        log('续期后天数未增加, 不更新 time.txt (下一轮重试)')
+
+    notify('renew', '🎉 <b>HostShip 续期成功</b>' if ok else '⚠️ <b>HostShip 续期待确认</b>',
            [f'服务器: <b>{name}</b> (<code>{SERVER_ID}</code>)',
-            f'剩余: {renewal} 天 → <b>{new_renewal}</b> 天'],
-           renewal, new_renewal, detail='Renewal successful')
+            f'剩余: {renewal} 天 → <b>{new_renewal}</b> 天',
+            f'time.txt: {now if ok else "未更新, 下一轮重试"}'],
+           renewal, new_renewal, detail='Renewal successful' if ok else 'Days not increased')
 
 
 if __name__ == '__main__':
