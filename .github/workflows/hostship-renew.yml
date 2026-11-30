@@ -3,7 +3,7 @@ name: HostShip Auto Renew
 on:
   schedule:
     # 每天 2 次: 北京 07:43 / 19:43 (UTC 23:43 / 11:43)
-    - cron: '43 23,11 * * *'
+    - cron: '16 22,10 * * *'
   workflow_dispatch:
 
 permissions:
@@ -30,21 +30,21 @@ jobs:
           HS_API_KEY: ${{ secrets.HS_API_KEY }}
           HS_SERVER_ID: ${{ vars.HS_SERVER_ID }}
           HS_PANEL_URL: ${{ vars.HS_PANEL_URL }}
-          RENEW_THRESHOLD: ${{ vars.RENEW_THRESHOLD }}
+          RENEW_INTERVAL: ${{ vars.RENEW_INTERVAL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python "$(find . -name hostship_renew.py -print -quit)"
 
-      - name: 🕒 更新运行时间
+      # time.txt 由脚本在续期成功后写入 (仅日期), 这里只负责把变更提交回仓库
+      - name: 🕒 提交 time.txt
         if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
           git add time.txt
           if git diff --cached --quiet; then
-            echo "No need to commit"
+            echo "time.txt unchanged, skip commit"
           else
-            git commit -m "⏱️ Auto Update by Github Actions $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
+            git commit -m "⏱️ Renewed on $(TZ=Asia/Shanghai date +'%Y-%m-%d')"
             git push origin main
           fi
